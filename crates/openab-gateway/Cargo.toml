@@ -35,7 +35,7 @@ urlencoding = "2"
 wiremock = "0.6"
 
 [features]
-default = ["telegram", "line", "feishu", "googlechat", "wecom", "teams", "lineworks"]
+default = ["telegram", "line", "feishu", "googlechat", "wecom", "teams", "lineworks", "ilink"]
 telegram = []
 line = []
 feishu = []
@@ -44,3 +44,4 @@ wecom = []
 teams = []
 acp = []
 lineworks = []
+ilink = []

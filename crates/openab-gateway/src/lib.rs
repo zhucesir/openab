@@ -81,8 +81,11 @@ pub struct AppState {
     pub acp_reply_registry: Option<adapters::acp_server::AcpReplyRegistry>,
     #[cfg(feature = "acp")]
     pub acp_tunnel_registry: Option<adapters::acp_server::AcpTunnelRegistry>,
+
     #[cfg(feature = "lineworks")]
     pub lineworks: Option<Arc<adapters::lineworks::LineWorksAdapter>>,
+    #[cfg(feature = "ilink")]
+    pub ilink: Option<Arc<adapters::ilink::ILinkAdapter>>,
     pub ws_token: Option<String>,
     pub event_tx: broadcast::Sender<String>,
     pub reply_token_cache: ReplyTokenCache,
@@ -96,7 +99,6 @@ pub struct AppState {
     pub trust_probe: Option<IngressTrustProbe>,
     pub client: reqwest::Client,
 }
-
 
 impl AppState {
     /// Create a minimal AppState for testing. Only requires an `event_tx` sender;
@@ -135,15 +137,20 @@ impl AppState {
             acp_reply_registry: None,
             #[cfg(feature = "acp")]
             acp_tunnel_registry: None,
+
             #[cfg(feature = "lineworks")]
             lineworks: None,
+            #[cfg(feature = "ilink")]
+            ilink: None,
             ws_token: None,
             event_tx,
             reply_token_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             line_webhook_semaphore: Arc::new(Semaphore::new(LINE_WEBHOOK_CONCURRENCY_MAX)),
-        lineworks_webhook_semaphore: Arc::new(Semaphore::new(LINEWORKS_WEBHOOK_CONCURRENCY_MAX)),
-        lineworks_ingress_queue: Arc::new(Semaphore::new(LINEWORKS_INGRESS_QUEUE_MAX)),
-        trust_probe: None,
+            lineworks_webhook_semaphore: Arc::new(Semaphore::new(
+                LINEWORKS_WEBHOOK_CONCURRENCY_MAX,
+            )),
+            lineworks_ingress_queue: Arc::new(Semaphore::new(LINEWORKS_INGRESS_QUEUE_MAX)),
+            trust_probe: None,
             client: reqwest::Client::new(),
         }
     }
@@ -184,8 +191,8 @@ impl AppState {
 
         // Feishu
         #[cfg(feature = "feishu")]
-        let feishu = adapters::feishu::FeishuConfig::from_env()
-            .map(adapters::feishu::FeishuAdapter::new);
+        let feishu =
+            adapters::feishu::FeishuConfig::from_env().map(adapters::feishu::FeishuAdapter::new);
 
         // Google Chat
         #[cfg(feature = "googlechat")]
@@ -209,16 +216,20 @@ impl AppState {
 
         // WeCom
         #[cfg(feature = "wecom")]
-        let wecom = adapters::wecom::WecomConfig::from_env()
-            .map(adapters::wecom::WecomAdapter::new);
+        let wecom =
+            adapters::wecom::WecomConfig::from_env().map(adapters::wecom::WecomAdapter::new);
 
         // ACP Server
         #[cfg(feature = "acp")]
         let acp = adapters::acp_server::AcpConfig::from_env();
         #[cfg(feature = "acp")]
-        let acp_reply_registry = acp.as_ref().map(|_| adapters::acp_server::new_reply_registry());
+        let acp_reply_registry = acp
+            .as_ref()
+            .map(|_| adapters::acp_server::new_reply_registry());
         #[cfg(feature = "acp")]
-        let acp_tunnel_registry = acp.as_ref().map(|_| adapters::acp_server::new_tunnel_registry());
+        let acp_tunnel_registry = acp
+            .as_ref()
+            .map(|_| adapters::acp_server::new_tunnel_registry());
         // LINE WORKS
         #[cfg(feature = "lineworks")]
         let lineworks = adapters::lineworks::LineWorksConfig::from_env().map(|config| {
@@ -257,15 +268,21 @@ impl AppState {
             acp_reply_registry,
             #[cfg(feature = "acp")]
             acp_tunnel_registry,
+
             #[cfg(feature = "lineworks")]
             lineworks,
+            #[cfg(feature = "ilink")]
+            ilink: adapters::ilink::ILinkConfig::from_env()
+                .map(|cfg| Arc::new(adapters::ilink::ILinkAdapter::new(cfg))),
             ws_token,
             event_tx,
             reply_token_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             line_webhook_semaphore: Arc::new(Semaphore::new(LINE_WEBHOOK_CONCURRENCY_MAX)),
-        lineworks_webhook_semaphore: Arc::new(Semaphore::new(LINEWORKS_WEBHOOK_CONCURRENCY_MAX)),
-        lineworks_ingress_queue: Arc::new(Semaphore::new(LINEWORKS_INGRESS_QUEUE_MAX)),
-        trust_probe: None,
+            lineworks_webhook_semaphore: Arc::new(Semaphore::new(
+                LINEWORKS_WEBHOOK_CONCURRENCY_MAX,
+            )),
+            lineworks_ingress_queue: Arc::new(Semaphore::new(LINEWORKS_INGRESS_QUEUE_MAX)),
+            trust_probe: None,
             client,
         }
     }
@@ -425,7 +442,12 @@ impl AppState {
     /// no adapter, matching env-only semantics.
     #[cfg(feature = "wecom")]
     pub fn apply_wecom_config(&mut self, cfg: GatewayWecomConfig) {
-        let streaming = if cfg.streaming_enabled { "true" } else { "false" }.to_string();
+        let streaming = if cfg.streaming_enabled {
+            "true"
+        } else {
+            "false"
+        }
+        .to_string();
         let debounce = cfg.debounce_secs.to_string();
         self.wecom = adapters::wecom::WecomConfig::from_reader(|k| match k {
             "WECOM_CORP_ID" => cfg.corp_id.clone(),
@@ -598,10 +620,16 @@ impl Default for ServeConfig {
 /// Start the standalone gateway server. This is the main entry point extracted
 /// from the gateway binary — the binary becomes a thin wrapper around this.
 pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
-    use axum::{routing::{get, post}, Router};
+    use axum::{
+        routing::{get, post},
+        Router,
+    };
     use tracing::{info, warn};
 
-    let ServeConfig { listen_addr, ws_token } = config;
+    let ServeConfig {
+        listen_addr,
+        ws_token,
+    } = config;
 
     if ws_token.is_none() {
         warn!("GATEWAY_WS_TOKEN not set — WebSocket connections are NOT authenticated (insecure)");
@@ -617,7 +645,10 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     // ACP Server adapter. Fail-open (no transport key) is only allowed on a loopback
     // bind; a non-loopback bind without OPENAB_ACP_AUTH_KEY refuses to mount /acp.
     #[cfg(feature = "acp")]
-    if std::env::var("OPENAB_ACP_ENABLED").map(|v| v == "true" || v == "1").unwrap_or(false) {
+    if std::env::var("OPENAB_ACP_ENABLED")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false)
+    {
         let acp_key = std::env::var("OPENAB_ACP_AUTH_KEY").ok();
         match adapters::acp_server::acp_auth_ok_for_bind(acp_key.as_deref(), &listen_addr) {
             Ok(()) => {
@@ -729,7 +760,11 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
             let api_base = f.config.api_base();
             let idle_ms = f.config.card_idle_finalize_ms;
             tokio::spawn(adapters::feishu::run_idle_reaper(
-                sessions, token_cache, client, api_base, idle_ms,
+                sessions,
+                token_cache,
+                client,
+                api_base,
+                idle_ms,
             ));
             info!(idle_ms, "feishu card-streaming idle reaper started");
         }
@@ -737,8 +772,8 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
 
     // Google Chat adapter
     #[cfg(feature = "googlechat")]
-    let googlechat_webhook_path = std::env::var("GOOGLE_CHAT_WEBHOOK_PATH")
-        .unwrap_or_else(|_| "/webhook/googlechat".into());
+    let googlechat_webhook_path =
+        std::env::var("GOOGLE_CHAT_WEBHOOK_PATH").unwrap_or_else(|_| "/webhook/googlechat".into());
     #[cfg(feature = "googlechat")]
     let google_chat = {
         let enabled = std::env::var("GOOGLE_CHAT_ENABLED")
@@ -746,7 +781,10 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
             .unwrap_or(false);
         if enabled {
             info!(path = %googlechat_webhook_path, "googlechat adapter enabled");
-            app = app.route(&googlechat_webhook_path, post(adapters::googlechat::webhook));
+            app = app.route(
+                &googlechat_webhook_path,
+                post(adapters::googlechat::webhook),
+            );
             Some(adapters::googlechat::GoogleChatAdapter::from_parts(
                 std::env::var("GOOGLE_CHAT_SA_KEY_JSON").ok(),
                 std::env::var("GOOGLE_CHAT_SA_KEY_FILE").ok(),
@@ -839,8 +877,12 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         acp_reply_registry,
         #[cfg(feature = "acp")]
         acp_tunnel_registry,
+
         #[cfg(feature = "lineworks")]
         lineworks,
+        #[cfg(feature = "ilink")]
+        ilink: adapters::ilink::ILinkConfig::from_env()
+            .map(|cfg| Arc::new(adapters::ilink::ILinkAdapter::new(cfg))),
         ws_token,
         event_tx,
         reply_token_cache,
@@ -879,7 +921,11 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
                 cache.retain(|_, (_, t)| t.elapsed().as_secs() < REPLY_TOKEN_TTL_SECS);
                 let after = cache.len();
                 if before != after {
-                    info!(removed = before - after, remaining = after, "reply token cache sweep");
+                    info!(
+                        removed = before - after,
+                        remaining = after,
+                        "reply token cache sweep"
+                    );
                 }
             }
         });
@@ -896,7 +942,11 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
                 urls.retain(|_, (_, t)| t.elapsed().as_secs() < 4 * 3600);
                 let after = urls.len();
                 if before != after {
-                    info!(removed = before - after, remaining = after, "teams service_url cache cleanup");
+                    info!(
+                        removed = before - after,
+                        remaining = after,
+                        "teams service_url cache cleanup"
+                    );
                 }
             }
         });
@@ -909,6 +959,17 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
 
     // Spawn feishu WebSocket long-connection if configured
     let (feishu_shutdown_tx, feishu_shutdown_rx) = tokio::sync::watch::channel(false);
+
+    // Start iLink long polling if configured
+    #[cfg(feature = "ilink")]
+    if let Some(ref ilink_adapter) = state.ilink {
+        let adapter_clone = ilink_adapter.clone();
+        let tx = state.event_tx.clone();
+        tokio::spawn(async move {
+            adapter_clone.start_polling(tx).await;
+        });
+    }
+
     #[cfg(feature = "feishu")]
     if feishu_ws_mode {
         if let Some(ref feishu) = state.feishu {
@@ -1057,12 +1118,21 @@ async fn handle_oab_connection(state: Arc<AppState>, socket: axum::extract::ws::
                                     warn!("reply for googlechat but adapter not configured");
                                 }
                             }
+
                             #[cfg(feature = "wecom")]
                             "wecom" => {
                                 if let Some(ref wecom) = state_for_recv.wecom {
                                     wecom.handle_reply(&reply, &state_for_recv.event_tx).await;
                                 } else {
                                     warn!("reply for wecom but adapter not configured");
+                                }
+                            }
+                            #[cfg(feature = "ilink")]
+                            "ilink" => {
+                                if let Some(ref ilink) = state_for_recv.ilink {
+                                    ilink.handle_reply(&reply, &state_for_recv.event_tx).await;
+                                } else {
+                                    warn!("reply for ilink but adapter not configured");
                                 }
                             }
                             #[cfg(feature = "acp")]
@@ -1075,9 +1145,7 @@ async fn handle_oab_connection(state: Arc<AppState>, socket: axum::extract::ws::
                             "lineworks" => {
                                 if let Some(ref lineworks) = state_for_recv.lineworks {
                                     let ok = adapters::lineworks::dispatch_lineworks_reply(
-                                        &client,
-                                        lineworks,
-                                        &reply,
+                                        &client, lineworks, &reply,
                                     )
                                     .await;
                                     if !ok {
