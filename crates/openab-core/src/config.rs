@@ -133,7 +133,8 @@ fn default_mcp_listen() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct AgentCoreConfig {    /// AgentCore Runtime ARN (required)
+pub struct AgentCoreConfig {
+    /// AgentCore Runtime ARN (required)
     pub runtime_arn: String,
     /// ACP agent command to run in the PTY shell (default: kiro-cli acp --trust-all-tools)
     #[serde(default = "default_agentcore_shell_command")]
@@ -244,6 +245,7 @@ pub struct Config {
     pub googlechat: Option<GoogleChatConfig>,
     pub teams: Option<TeamsConfig>,
     pub feishu: Option<FeishuConfig>,
+    pub ilink: Option<ILinkConfig>,
     pub agentcore: Option<AgentCoreConfig>,
     /// OAB MCP Facade (`[mcp]` — OAB MCP Adapter ADR §6.2/§6.3). Presence is
     /// the opt-in signal: absent = no facade, no listener, no new behavior.
@@ -1461,6 +1463,14 @@ pub struct FeishuConfig {
     pub allow_all_users: Option<bool>,
 }
 
+/// First-class `[ilink]` section for WeChat iLink protocol config.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ILinkConfig {
+    pub allow_all_users: Option<bool>,
+    pub allowed_users: Option<Vec<String>>,
+}
+
 impl FeishuConfig {
     /// Render the typed fields into the env-var string form, config value
     /// first, falling back to the corresponding `FEISHU_*` env var. The
@@ -1568,6 +1578,16 @@ impl FeishuConfig {
         PlatformTrustConfig {
             allow_all_users: self.allow_all_users,
             allowed_users: self.allowed_users.clone(),
+        }
+    }
+}
+
+impl ILinkConfig {
+    pub fn trust_config(&self) -> PlatformTrustConfig {
+        PlatformTrustConfig {
+            allow_all_users: self.allow_all_users,
+            allowed_users: self.allowed_users.clone(),
+            ..Default::default()
         }
     }
 }
@@ -3245,6 +3265,7 @@ allowed_users = ["uuid-a", "uuid-b"]
         // Absent sections → None (trust falls back to legacy GATEWAY_* seed).
         let cfg = parse_config_str("[discord]\nbot_token = \"x\"\n", "test").unwrap();
         assert!(cfg.wecom.is_none());
+        assert!(cfg.ilink.is_none());
         assert!(cfg.googlechat.is_none());
         assert!(cfg.teams.is_none());
         assert!(cfg.lineworks.is_none());
